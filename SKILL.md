@@ -38,6 +38,7 @@ box kill current -f                           # destroy when done (use-and-destr
 
 ## Rules for agents
 
+- **`current` is per session.** It is the last box *this* agent session created or resumed, keyed by `$BOX_SESSION`, else `$CLAUDE_CODE_SESSION_ID`, else `$CODEX_THREAD_ID`. Parallel agents never resolve `current` to each other's box. A runtime with none of these set shares one `current`: set `BOX_SESSION` or pass the id.
 - **Secrets never go in arguments.** Fetch them on the user's machine and pipe them in: `printf %s "$TOKEN" | box exec current -- 'umask 077; cat > /root/.token'`, or `box cp` a file with mode 600. Boxes are disposable; kill them when done.
 - **Runtimes come from mise.** `box new --tools "node@24 pnpm@12.4.2 go@latest"` or `box exec current -- 'mise use -g node@24'`. Do not `apt-get install` language runtimes.
 - **Playwright** can use the system Chromium (`executablePath: $(which chromium)`); Chromium runs headless with `--no-sandbox` in the container.
