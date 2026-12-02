@@ -828,11 +828,24 @@ ttl_seconds() {
   case "$u" in s) echo "$n";; m) echo $((n*60));; h) echo $((n*3600));; d) echo $((n*86400));; esac
 }
 
+# Each agent session gets its own "current", so parallel agents never act on each other's box.
+# A plain terminal (no session id in the env) keeps the shared ~/.box/current.
+session_key() {
+  printf '%s' "${BOX_SESSION:-${CLAUDE_CODE_SESSION_ID:-${CODEX_THREAD_ID:-}}}" | tr -c 'A-Za-z0-9._-' '-'
+}
+current_file() {
+  local k; k=$(session_key)
+  if [ -n "$k" ]; then echo "$STATE_DIR/sessions/$k"; else echo "$STATE_DIR/current"; fi
+}
+get_current() { cat "$(current_file)" 2>/dev/null || true; }
+set_current() { local f; f=$(current_file); mkdir -p "${f%/*}"; printf '%s' "$1" >"$f"; }
+clear_current_if() { [ "$(get_current)" != "$1" ] || rm -f "$(current_file)"; }
+
 resolve_id() {
   local a=${1:-current}
   if [ "$a" = current ]; then
-    [ -s "$STATE_DIR/current" ] || die "no current box; run 'box new' or pass an id"
-    a=$(cat "$STATE_DIR/current")
+    a=$(get_current)
+    [ -n "$a" ] || die "no current box for this session; run 'box new' or pass an id"
   fi
   [[ $a =~ ^[0-9]+$ ]] || die "bad id '$a'"
   echo "$a"
@@ -1088,7 +1101,7 @@ cmd_new() {
   fi
   read -r id ip <<<"$out"
   rm -f "$(known_hosts "$id")"                # a reused id must never inherit the old box's host key
-  printf '%s' "$id" >"$STATE_DIR/current"
+  set_current "$id"
   [ -z "$tools" ] || install_tools "$id" "$tools"
   echo "$id $ip"
 }
@@ -1268,7 +1281,7 @@ cmd_doctor() {
 
 doctor_e2e() {
   local cur out id ip lease exp1 exp2 rc=0
-  cur=$(cat "$STATE_DIR/current" 2>/dev/null || true)
+  cur=$(get_current)
   out=$(cmd_new --name "doctor-$RANDOM" --ttl 15m --disk 4 --owner doctor 2>/dev/null) || { doc_line FAIL "could not create a test box"; return; }
   read -r id ip <<<"$out"
   doc_line ok "created test box $id ($ip)"
@@ -1287,7 +1300,7 @@ doctor_e2e() {
   rcall kill "$id" >/dev/null 2>&1 || rc=1
   rm -f "$(known_hosts "$id")"
   if rcall guard "$id" >/dev/null 2>&1; then doc_line FAIL "test box $id still exists after kill"; else doc_line ok "test box destroyed"; fi
-  if [ -n "$cur" ]; then printf '%s' "$cur" >"$STATE_DIR/current"; else rm -f "$STATE_DIR/current"; fi
+  if [ -n "$cur" ]; then set_current "$cur"; else rm -f "$(current_file)"; fi
 }
 
 # ---- leases, cleanup, jobs ------------------------------------------------------------------------
@@ -1380,7 +1393,7 @@ cmd_resume() {
   [ "${1:-}" = --ttl ] && ttl=${2:?--ttl needs a value}
   out=$(rcall resume "$id" "$(ttl_seconds "$ttl")")
   read -r id ip <<<"$out"
-  printf '%s' "$id" >"$STATE_DIR/current"
+  set_current "$id"
   echo "$id $ip"
 }
 
@@ -1397,7 +1410,7 @@ cmd_kill() {
   fi
   rcall kill "$id"
   rm -f "$(known_hosts "$id")"
-  if [ -s "$STATE_DIR/current" ] && [ "$(cat "$STATE_DIR/current")" = "$id" ]; then rm -f "$STATE_DIR/current"; fi
+  clear_current_if "$id"
   log "destroyed $id"
 }
 
@@ -1537,7 +1550,9 @@ COMMANDS
   box help | -h                 this
 
 SEMANTICS
-  <id>              numeric CT id (e.g. 9101). "current" = last box you created/resumed.
+  <id>              numeric CT id (e.g. 9101). "current" = last box this session created/resumed.
+                    Session = $BOX_SESSION, else $CLAUDE_CODE_SESSION_ID, else $CODEX_THREAD_ID;
+                    with none set, one shared "current" (fine for a single human terminal).
   lease             boxes expire after TTL (default 1h) of inactivity: box exec/ssh/cp/snap/shot and
                     an attached 'box ssh' renew it (never past MAX_LIFETIME, default 7d, since creation).
                     resume --ttl / extend set it explicitly. Stored as expires_<epoch> in the CT notes.
@@ -1565,8 +1580,8 @@ CONFIG & STATE
   ~/.config/box/config   shell-sourced config (written by init): PVE_HOST PVE_HOST_ALT SSH_KEY STORAGE
                          BRIDGE TEMPLATE_VOLID GOLDEN_CTID ID_MIN ID_MAX defaults, guards, OWNER,
                          CONNECT_TIMEOUT IDLE_RENEW MAX_LIFETIME GRACE DESTROY_AFTER RECONNECT_TRIES
-  ~/.box/                local state: "current" file, per-box known_hosts, ssh control socket
-  env overrides          BOX_CONFIG BOX_STATE BOX_FORCE=1
+  ~/.box/                local state: "current" file, sessions/<key> per agent, per-box known_hosts, ssh control socket
+  env overrides          BOX_CONFIG BOX_STATE BOX_FORCE=1 BOX_SESSION
 USAGE
 }
 

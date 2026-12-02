@@ -270,6 +270,34 @@ check "...and says it is safe to run again" grep -q 'safe to run' "$T/rec2.err"
 check "dropped creation, half built: rc 3" grep -q 'rc=3' "$T/rec3"
 check "...and names the box to inspect" grep -q '9105' "$T/rec3.err"
 
+echo "current per session"
+mkdir -p "$T/cur"
+( . "$ROOT/box"; set +e
+  STATE_DIR="$T/cur"; unset BOX_SESSION CLAUDE_CODE_SESSION_ID CODEX_THREAD_ID
+  echo 9101 >"$T/cur.next"
+  rcall() { local n; case "$1" in
+    new) n=$(cat "$T/cur.next"); echo $((n+1)) >"$T/cur.next"; echo "$n 10.0.0.1";;
+    kill) echo "kill $2" >>"$T/cur.kills";; esac; }
+  log() { :; }
+  BOX_SESSION=agent-a cmd_new >/dev/null
+  BOX_SESSION=agent-b cmd_new >/dev/null
+  echo "a=$(BOX_SESSION=agent-a resolve_id current) b=$(BOX_SESSION=agent-b resolve_id current)" >"$T/cur.ids"
+  BOX_SESSION=agent-a cmd_kill current -f
+  (BOX_SESSION=agent-a resolve_id current) >/dev/null 2>"$T/cur.a.err"; echo "rc=$?" >>"$T/cur.a.err"
+  echo "b=$(BOX_SESSION=agent-b resolve_id current)" >"$T/cur.b"
+  CLAUDE_CODE_SESSION_ID=claude-1 cmd_new >/dev/null
+  CODEX_THREAD_ID=codex-1 cmd_new >/dev/null
+  echo "claude=$(CLAUDE_CODE_SESSION_ID=claude-1 resolve_id current) codex=$(CODEX_THREAD_ID=codex-1 resolve_id current)" >"$T/cur.auto"
+  cmd_new >/dev/null
+  echo "shared=$(resolve_id current) file=$(cat "$T/cur/current")" >"$T/cur.shared"
+)
+check "parallel sessions each resolve current to their own box" grep -q 'a=9101 b=9102' "$T/cur.ids"
+check "kill current destroys only the caller's box" test "$(cat "$T/cur.kills")" = "kill 9101"
+check "...and clears only the caller's current" grep -q 'rc=1' "$T/cur.a.err"
+check "...the other session keeps its current" grep -q 'b=9102' "$T/cur.b"
+check "Claude Code and Codex session ids key current by themselves" grep -q 'claude=9103 codex=9104' "$T/cur.auto"
+check "no session id: the shared ~/.box/current still works" grep -q 'shared=9105 file=9105' "$T/cur.shared"
+
 echo
 echo "passed $PASS, failed $FAILN"
 [ "$FAILN" = 0 ]

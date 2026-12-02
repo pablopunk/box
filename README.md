@@ -25,4 +25,6 @@ box doctor                            # check routes, host, leases, backups
 box cleanup install                   # host timer for expired boxes (report-only until you opt in)
 ```
 
+`current` is the last box this session created or resumed. Agent sessions (`$BOX_SESSION`, `$CLAUDE_CODE_SESSION_ID` or `$CODEX_THREAD_ID`) each get their own, so parallel agents never kill each other's box; a plain terminal keeps one shared `current`.
+
 Boxes expire after their lease (`--ttl`, renewed by activity). `box -h` lists everything else.
