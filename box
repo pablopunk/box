@@ -602,6 +602,64 @@ r_ensure_template() {
   echo "template ready: $tpl"
 }
 
+# Font stack for screenshots and GUI renders: Inter for sans/system-ui (and the macOS system font
+# names), JetBrains Mono for monospace, Noto Color Emoji, crisp grayscale hinting. Shared by the
+# golden build and 'box fonts' (retrofit an existing box without recreating it).
+fonts_script() {
+  cat <<'FONTS'
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+PKGS="fontconfig fonts-inter fonts-inter-variable fonts-jetbrains-mono fonts-noto-color-emoji"
+apt-get install -y --no-install-recommends $PKGS >/dev/null 2>&1 \
+  || { apt-get update >/dev/null; apt-get install -y --no-install-recommends $PKGS >/dev/null; }
+cat >/etc/fonts/local.conf <<'XML'
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+<!-- Written by box (golden build / 'box fonts'). Generic families resolve to Inter and JetBrains Mono
+     (the NL cut: no ligatures, so code renders like SF Mono, without != turning into a glyph). -->
+<fontconfig>
+  <match target="font">
+    <edit name="antialias" mode="assign"><bool>true</bool></edit>
+    <edit name="hinting" mode="assign"><bool>true</bool></edit>
+    <edit name="autohint" mode="assign"><bool>false</bool></edit>
+    <edit name="hintstyle" mode="assign"><const>hintslight</const></edit>
+    <edit name="rgba" mode="assign"><const>none</const></edit>
+    <edit name="lcdfilter" mode="assign"><const>lcddefault</const></edit>
+  </match>
+  <alias binding="same"><family>sans-serif</family>
+    <prefer><family>Inter</family><family>Inter Variable</family><family>Noto Color Emoji</family></prefer></alias>
+  <alias binding="same"><family>system-ui</family>
+    <prefer><family>Inter</family><family>Inter Variable</family></prefer></alias>
+  <alias binding="same"><family>ui-sans-serif</family><prefer><family>Inter</family></prefer></alias>
+  <alias binding="same"><family>-apple-system</family><prefer><family>Inter</family></prefer></alias>
+  <alias binding="same"><family>BlinkMacSystemFont</family><prefer><family>Inter</family></prefer></alias>
+  <alias binding="same"><family>SF Pro</family><prefer><family>Inter</family></prefer></alias>
+  <alias binding="same"><family>SF Pro Text</family><prefer><family>Inter</family></prefer></alias>
+  <alias binding="same"><family>SF Pro Display</family><prefer><family>Inter</family></prefer></alias>
+  <alias binding="same"><family>monospace</family>
+    <prefer><family>JetBrains Mono NL</family><family>JetBrains Mono</family><family>Noto Color Emoji</family></prefer></alias>
+  <alias binding="same"><family>ui-monospace</family><prefer><family>JetBrains Mono NL</family></prefer></alias>
+  <alias binding="same"><family>SF Mono</family><prefer><family>JetBrains Mono NL</family></prefer></alias>
+  <alias binding="same"><family>Menlo</family><prefer><family>JetBrains Mono NL</family></prefer></alias>
+  <alias binding="same"><family>emoji</family><prefer><family>Noto Color Emoji</family></prefer></alias>
+</fontconfig>
+XML
+fc-cache -f >/dev/null
+echo "FONTS_OK: sans-serif=$(fc-match -f '%{family[0]}' sans-serif) system-ui=$(fc-match -f '%{family[0]}' system-ui) monospace=$(fc-match -f '%{family[0]}' monospace)"
+FONTS
+}
+
+# r_fonts <id>: install the font stack in a running box.
+r_fonts() {
+  local id=$1 tmp
+  guard "$id"
+  [ "$(status_of "$id")" = running ] || die "CT $id is not running"
+  renew_quiet "$id"
+  tmp=$(mktemp /tmp/box-fonts.XXXXXX); fonts_script >"$tmp"
+  pct push "$id" "$tmp" /root/box-fonts.sh >&2; rm -f "$tmp"
+  pct exec "$id" -- bash -c 'bash /root/box-fonts.sh; rc=$?; rm -f /root/box-fonts.sh; exit $rc' </dev/null
+}
+
 r_golden_build() {
   local pub=$1 tpl=$2 force=${3:-0} keyf prov
   if [ -e "$(conf_of "$GOLDEN_CTID")" ]; then
@@ -638,6 +696,9 @@ apt-get install -y --no-install-recommends xvfb openbox xdotool scrot x11-utils 
 # Headless browser for 'box snap' and Playwright (use the system chromium via executablePath).
 apt-get install -y --no-install-recommends chromium fonts-liberation fonts-noto-color-emoji \
   || echo "WARN: chromium failed"
+# UI font stack (Inter, JetBrains Mono, emoji) and fontconfig defaults; see fonts_script.
+bash /root/box-fonts.sh || echo "WARN: fonts failed"
+rm -f /root/box-fonts.sh
 # A real UTF-8 locale, so forwarded LC_* variables do not print setlocale warnings.
 sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen && locale-gen >/dev/null || echo "WARN: locale-gen failed"
 # mise manages every language runtime (node, pnpm, go, python): 'box new --tools "node@24 pnpm"'.
@@ -707,6 +768,7 @@ rm -f /etc/ssh/ssh_host_*
 : >/etc/machine-id
 PROV
   pct push "$GOLDEN_CTID" "$prov" /root/provision.sh >&2
+  fonts_script >"$prov"; pct push "$GOLDEN_CTID" "$prov" /root/box-fonts.sh >&2
   pct exec "$GOLDEN_CTID" -- bash /root/provision.sh </dev/null >&2 || die "provisioning failed; CT $GOLDEN_CTID left running for inspection"
   pct exec "$GOLDEN_CTID" -- rm -f /root/provision.sh </dev/null
   rm -f "$prov"
@@ -1424,6 +1486,14 @@ cmd_shot() {
   mv "$tmp" "$out"; echo "$out"
 }
 
+# box fonts [id|current]: install the UI font stack (Inter, JetBrains Mono, fontconfig defaults)
+# in an existing box. New boxes get it from the golden; this retrofits boxes cloned before it.
+cmd_fonts() {
+  local id
+  id=$(resolve_id "${1:-current}")
+  rcall fonts "$id"
+}
+
 # remote_spec <arg>: succeeds when arg is <id|current>:<path>; sets R_ID and R_PATH.
 remote_spec() {
   [[ ${1:-} =~ ^(current|[0-9]+):(.*)$ ]] || return 1
@@ -1542,6 +1612,8 @@ COMMANDS
   box resume <id|current> [--ttl 1h]  start again + extend TTL -> prints "<id> <ip>"
   box kill <id|current> [-f]    DESTROY box and disk. Confirms on a TTY; -f required in scripts
   box shot <id|current> [out.png]     Xvfb :99 screenshot (starts display if needed)
+  box fonts [id|current]        install the UI font stack in an existing box (Inter for sans-serif and
+                                system-ui, JetBrains Mono for monospace). New boxes already have it
   box doctor [--fix] [--e2e]    routes (LAN/Tailscale, same host key), host commands, golden, cleanup timer,
                                 leases, tmux, backup exclusions; exit 1 on FAIL. --fix adds missing backup
                                 exclusions. --e2e also creates, uses and destroys a throwaway box
@@ -1592,7 +1664,7 @@ main() {
     init) cmd_init "$@";; golden) cmd_golden "$@";; new) cmd_new "$@";; exec) cmd_exec "$@";;
     ssh) cmd_ssh "$@";; doctor) cmd_doctor "$@";; extend) cmd_extend "$@";; adopt) cmd_adopt "$@";;
     cleanup) cmd_cleanup "$@";; job) cmd_job "$@";; list|ls) cmd_list;; stop) cmd_stop "$@";; resume) cmd_resume "$@";;
-    kill|rm) cmd_kill "$@";; shot) cmd_shot "$@";; snap) cmd_snap "$@";; cp) cmd_cp "$@";; gc) cmd_gc "$@";;
+    kill|rm) cmd_kill "$@";; shot) cmd_shot "$@";; fonts) cmd_fonts "$@";; snap) cmd_snap "$@";; cp) cmd_cp "$@";; gc) cmd_gc "$@";;
     help|-h|--help) usage;; *) usage >&2; exit 2;;
   esac
 }
