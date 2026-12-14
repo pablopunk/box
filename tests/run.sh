@@ -298,6 +298,17 @@ check "...the other session keeps its current" grep -q 'b=9102' "$T/cur.b"
 check "Claude Code and Codex session ids key current by themselves" grep -q 'claude=9103 codex=9104' "$T/cur.auto"
 check "no session id: the shared ~/.box/current still works" grep -q 'shared=9105 file=9105' "$T/cur.shared"
 
+# ---- font stack: the script is valid bash and its fontconfig file is well-formed XML
+( . "$T/lib_nodispatch.sh"; fonts_script ) >"$T/fonts.sh"
+check "fonts script parses as bash" bash -n "$T/fonts.sh"
+sed -n "/^cat >\/etc\/fonts\/local.conf <<'XML'/,/^XML$/p" "$T/fonts.sh" | sed '1d;$d' >"$T/local.conf"
+check "fonts local.conf is well-formed XML" python3 -c 'import sys, xml.dom.minidom as m; m.parse(sys.argv[1])' "$T/local.conf"
+check "sans-serif and system-ui prefer Inter, monospace JetBrains Mono" python3 -c '
+import sys, xml.etree.ElementTree as E
+want = {"sans-serif": "Inter", "system-ui": "Inter", "monospace": "JetBrains Mono NL"}
+got = {a.find("family").text: a.find("prefer/family").text for a in E.parse(sys.argv[1]).getroot().iter("alias")}
+sys.exit(any(got.get(k) != v for k, v in want.items()))' "$T/local.conf"
+
 echo
 echo "passed $PASS, failed $FAILN"
 [ "$FAILN" = 0 ]
