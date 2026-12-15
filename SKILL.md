@@ -43,7 +43,7 @@ box kill current -f                           # destroy when done (use-and-destr
 - **Secrets never go in arguments.** Fetch them on the user's machine and pipe them in: `printf %s "$TOKEN" | box exec current -- 'umask 077; cat > /root/.token'`, or `box cp` a file with mode 600. Boxes are disposable; kill them when done.
 - **Runtimes come from mise.** `box new --tools "node@24 pnpm@12.4.2 go@latest"` or `box exec current -- 'mise use -g node@24'`. Do not `apt-get install` language runtimes.
 - **Playwright** can use the system Chromium (`executablePath: $(which chromium)`); Chromium runs headless with `--no-sandbox` in the container.
-- **Network:** a box reaches the internet, the testing environment and PR previews (`pr-<N>-maze-webapp.testingmazeco.cloud`). No VPN or local dev environment is needed for those.
+- **Network:** boxes get static IPs (`192.168.1.40-99` by default, outside the router DHCP pool, ping+ARP verified) so a flaky router DHCP can never leave a box address-less. A box reaches the internet, the testing environment and PR previews (`pr-<N>-maze-webapp.testingmazeco.cloud`). No VPN or local dev environment is needed for those.
 - **Capacity:** at most `MAX_RUNNING` boxes run at once (default 6, set in `~/.config/box/config`). The host RAM guard is the real limit. If `box new` refuses, stop or kill one (`box list`, `box kill <id> -f`). Low swap alone never blocks — it only warns.
 
 ## Key semantics

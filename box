@@ -33,6 +33,14 @@ default_key() {
 : "${MIN_FREE_MB:=1536}"
 : "${MIN_SWAP_WARN_MB:=1024}"     # warning threshold only; swap-full with free RAM is normal (Linux keeps idle pages swapped)
 : "${MAX_STORAGE_PCT:=85}"
+# Static IPs for boxes, outside the LAN DHCP pool (the ZTE router serves
+# 192.168.1.200-254 and ignores DISCOVERs when the pool is busy, which used to
+# leave new boxes without an address). New boxes get the first free address in
+# IP_START..IP_END, verified by config scan + ping + ARP before assignment.
+: "${IP_BASE:=192.168.1}"
+: "${IP_START:=40}"
+: "${IP_END:=99}"
+: "${IP_GW:=192.168.1.1}"
 : "${OWNER:=${USER:-box}}"
 : "${CONNECT_TIMEOUT:=5}"       # seconds to wait per Proxmox address before trying the other one
 : "${IDLE_RENEW:=1}"            # 1 = box commands and attached sessions renew a managed box's lease
@@ -110,23 +118,25 @@ ct_ip() {
     | awk '{print $4}' | cut -d/ -f1 | sed -n 1p
 }
 
-# Wait until the CT answers pct exec AND eth0 has a DHCP address; then wait (best effort) for sshd.
-# DHCP on busy LANs (e.g. ISP routers under burst) can miss the first DISCOVER,
-# and clones can briefly try to renew the golden image's stale lease, so retry
-# dhclient once and restart systemd-networkd before giving up.
+# Wait until the CT answers pct exec AND eth0 has an IPv4 address; then wait (best effort) for sshd.
+# Static boxes get their address from LXC itself, so it appears as soon as the
+# network is up. DHCP boxes (legacy, or the golden) can miss the first OFFER on
+# busy LANs, so retry dhclient for those only — never on a static box, where a
+# dhclient run could add a second, colliding address from the router pool.
 wait_ready() {
-  local id=$1 t=${2:-90} i ip=""
+  local id=$1 t=${2:-90} i ip="" dhcp=0
+  [[ "$(top_conf "$id")" == *"ip=dhcp"* ]] && dhcp=1
   for ((i=0; i<t; i++)); do
     if pct exec "$id" -- true </dev/null >/dev/null 2>&1; then
       ip=$(ct_ip "$id" || true)
       [ -n "$ip" ] && break
-      if [ "$i" -eq 30 ] || [ "$i" -eq 60 ]; then
+      if [ "$dhcp" = 1 ] && { [ "$i" -eq 30 ] || [ "$i" -eq 60 ]; }; then
         pct exec "$id" -- dhclient -v eth0 </dev/null >/dev/null 2>&1 || true
       fi
     fi
     sleep 1
   done
-  if [ -z "$ip" ]; then
+  if [ -z "$ip" ] && [ "$dhcp" = 1 ]; then
     pct exec "$id" -- systemctl restart systemd-networkd </dev/null >/dev/null 2>&1 || true
     for ((i=0; i<15; i++)); do
       sleep 1
@@ -216,6 +226,27 @@ r_new_cleanup() {
   rm -f "$(reg_file "$NEW_ID")"
 }
 
+# Pick the first free static IP in IP_START..IP_END. Skips addresses already in a
+# box net0 config, then verifies with ping + ARP. Must run under box.lock.
+# Prints the bare IP (no /24). Honors BOX_SKIP_NET_CHECK=1 (tests).
+pick_free_ip() {
+  local o ip used
+  used=$(grep -h -o 'ip=[0-9.]*' "$PVE_ETC"/lxc/*.conf 2>/dev/null | sort -u || true)
+  for o in $(seq "$IP_START" "$IP_END"); do
+    ip=$IP_BASE.$o
+    grep -qx "ip=$ip" <<<"$used" && continue
+    if [ "${BOX_SKIP_NET_CHECK:-0}" = 1 ]; then echo "$ip"; return 0; fi
+    if ping -c1 -W1 "$ip" >/dev/null 2>&1; then continue; fi   # answers: taken
+    if command -v ip >/dev/null 2>&1; then
+      case "$(ip neigh show to "$ip" 2>/dev/null)" in
+        *REACHABLE*|*DELAY*|*PROBE*|*STALE*) continue ;;
+      esac
+    fi
+    echo "$ip"; return 0                                      # silent + no ARP: free
+  done
+  die "no free IP in $IP_BASE.$IP_START-$IP_END (raise IP_END or kill old boxes)"
+}
+
 # r_new <name> <cores> <mem> <disk> <ttl> <owner> <gpu> <req>
 # A dropped client connection must not kill a creation half way: ignore HUP/PIPE and keep stderr alive.
 # The client reconciles by <req> (see r_reconcile) instead of ever repeating the creation.
@@ -253,8 +284,9 @@ r_new() {
   backup_exclude add "$id"
   rm -f "$(reg_file "$id")"   # a stale record from a reused id must never vouch for a new CT
   pct clone "$GOLDEN_CTID" "$id" --hostname "$hn" "${clone_args[@]}" >&2
+  ip=$(pick_free_ip)
   pct set "$id" --tags box --onboot 0 --swap 0 --cores "$cores" --memory "$mem" \
-    --net0 "name=eth0,bridge=$BRIDGE,ip=dhcp,firewall=0,type=veth" >&2
+    --net0 "name=eth0,bridge=$BRIDGE,ip=$ip/24,gw=$IP_GW,firewall=0,type=veth" >&2
   set_desc "$id" "$owner" "$exp" "$hn" "$ttl" "$created" "$req"
   reg_write "$id" "$owner" "$created"
   cur=$(top_conf "$id" | sed -n 's/^rootfs:.*size=\([0-9]*\)G.*/\1/p')
@@ -266,6 +298,9 @@ r_new() {
   trap - ERR
   NEW_ID=""
   ip=$(wait_ready "$id")
+  # Clones inherit the golden's stale dhclient lease file; it can only cause a
+  # bogus RELEASE on boot, so drop it (silent if the box never runs dhclient).
+  pct exec "$id" -- rm -f /var/lib/dhcp/dhclient.eth0.leases /var/lib/dhcp/dhclient.eth0.leases~ </dev/null >/dev/null 2>&1 || true
   echo "$id $ip"
 }
 
@@ -583,7 +618,7 @@ r_doctor() {
 
 # Host-side health for 'box doctor'. One "ok|warn|FAIL<TAB>message" per line.
 r_hostcheck() {
-  local c id mode legacy=0 notmux="" avail swapfree swaptotal
+  local c id mode legacy=0 notmux="" avail swapfree swaptotal dhcplease=""
   for c in pct pvesh pvesm perl flock systemctl; do
     if command -v "$c" >/dev/null 2>&1; then echo "ok	host command: $c"; else echo "FAIL	host command missing: $c"; fi
   done
@@ -605,7 +640,10 @@ r_hostcheck() {
   for id in $(list_ids); do
     if [ -z "$(desc_field "$id" ttl)" ] || ! registered "$id"; then legacy=$((legacy+1)); fi
     if [ "$(status_of "$id")" = running ] && ! pct exec "$id" -- sh -c 'command -v tmux >/dev/null' </dev/null >/dev/null 2>&1; then notmux="$notmux $id"; fi
+    if [ "$(status_of "$id")" = running ] && [ "$(top_conf "$id" | grep -c 'ip=dhcp')" -gt 0 ]; then dhcplease="$dhcplease $id"; fi
   done
+  [ -z "$dhcplease" ] && echo "ok	every running box uses a static IP (no DHCP dependence)" \
+    || echo "warn	DHCP box(es):$dhcplease — inside the router pool and one reboot/flake away from no-IP; recreate to get a static IP"
   [ "$legacy" = 0 ] && echo "ok	every box has a lease and a registry entry" \
     || echo "warn	$legacy box(es) predate leases: cleanup skips them until 'box adopt all'"
   [ -z "$notmux" ] && echo "ok	tmux present in every running box" \
@@ -877,7 +915,7 @@ same_host_key() {
 
 remote_env() {
   local v
-  for v in GOLDEN_CTID ID_MIN ID_MAX STORAGE BRIDGE TEMPLATE_VOLID FULL_CLONE MAX_RUNNING MIN_FREE_MB MIN_SWAP_WARN_MB MAX_STORAGE_PCT; do
+  for v in GOLDEN_CTID ID_MIN ID_MAX STORAGE BRIDGE TEMPLATE_VOLID FULL_CLONE MAX_RUNNING MIN_FREE_MB MIN_SWAP_WARN_MB MAX_STORAGE_PCT IP_BASE IP_START IP_END IP_GW; do
     printf '%s=%q\n' "$v" "${!v}"
   done
   printf 'LEASE_RENEW=%q\nMAX_LIFETIME_S=%q\nGRACE_S=%q\nDESTROY_AFTER_S=%q\n' \
@@ -1151,6 +1189,10 @@ MAX_RUNNING=$MAX_RUNNING
 MIN_FREE_MB=$MIN_FREE_MB
 MIN_SWAP_WARN_MB=${MIN_SWAP_WARN_MB:-${MIN_SWAP_FREE_MB:-1024}}
 MAX_STORAGE_PCT=$MAX_STORAGE_PCT
+IP_BASE=${IP_BASE:-192.168.1}
+IP_START=${IP_START:-40}
+IP_END=${IP_END:-99}
+IP_GW=${IP_GW:-192.168.1.1}
 OWNER=$OWNER
 CONNECT_TIMEOUT=$CONNECT_TIMEOUT
 IDLE_RENEW=$IDLE_RENEW
@@ -1669,6 +1711,9 @@ SEMANTICS
                     soon as it answers. One-time setup: box init --alt root@<tailscale-ip> --force.
   safety            every command only touches ids 9101-9199 with PVE tag "box".
                     Anything else is refused. Truly destructive: kill, gc --destroy.
+  network           boxes use static IPs from IP_BASE.IP_START-IP_END (default 192.168.1.40-99),
+                    outside the router DHCP pool, ping+ARP verified before assignment. No DHCP,
+                    so a flaky router can never leave a box without an address.
   guards            new/resume refuse when host RAM is low, MAX_RUNNING boxes (default 6)
                     are running, or storage >=85%. Raise MAX_RUNNING in the config; the RAM guard
                     is the real limit. Low swap alone never blocks: it only warns (swap-full
