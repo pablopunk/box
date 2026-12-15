@@ -49,6 +49,12 @@ esac
 exit 0
 STUB
 printf '#!/bin/sh\nexit 0\n' >"$T/bin/sleep"; cp "$T/bin/sleep" "$T/bin/timeout"
+cat >"$T/bin/pvesm" <<'STUB'
+#!/usr/bin/env bash
+# stub pvesm: report plenty of free storage
+echo "Storage Type Status Total Used Available Use%"
+echo "local-lvm lvmthin active 100000 1000 99000 1.00%"
+STUB
 cat >"$T/bin/pvesh" <<'STUB'
 #!/usr/bin/env bash
 echo '[]'
@@ -73,13 +79,13 @@ reset() { rm -rf "$T/pve/lxc" "$T/ct" "$T/var" "$T/lock" "$T/calls"; mkdir -p "$
 # host <fn> [args]: run r_<fn> from the real library with test settings
 host() {
   local fn=$1; shift
-  bash -c "ID_MIN=9101; ID_MAX=9199; GOLDEN_CTID=9100; STORAGE=local-lvm; BRIDGE=vmbr0; FULL_CLONE=0; BOX_FORCE=1; MAX_LIFETIME_S=${MAX_LIFETIME_S:-604800}; GRACE_S=${GRACE_S:-600}; DESTROY_AFTER_S=${DESTROY_AFTER_S:-86400}; LEASE_RENEW=${LEASE_RENEW:-1}
+  bash -c "ID_MIN=9101; ID_MAX=9199; GOLDEN_CTID=9100; STORAGE=local-lvm; BRIDGE=vmbr0; FULL_CLONE=0; MAX_RUNNING=99; MIN_FREE_MB=0; MIN_SWAP_WARN_MB=0; MAX_STORAGE_PCT=99; MAX_LIFETIME_S=${MAX_LIFETIME_S:-604800}; GRACE_S=${GRACE_S:-600}; DESTROY_AFTER_S=${DESTROY_AFTER_S:-86400}; LEASE_RENEW=${LEASE_RENEW:-1}
 $(cat "$T/lib.sh")" box-remote "$fn" "$@"
 }
 # hostf <function> [args]: call an internal library function directly
 hostf() {
   local fn=$1; shift
-  bash -c "ID_MIN=9101; ID_MAX=9199; GOLDEN_CTID=9100; STORAGE=local-lvm; BRIDGE=vmbr0; FULL_CLONE=0; BOX_FORCE=1; MAX_LIFETIME_S=604800; GRACE_S=600; DESTROY_AFTER_S=86400; LEASE_RENEW=1
+  bash -c "ID_MIN=9101; ID_MAX=9199; GOLDEN_CTID=9100; STORAGE=local-lvm; BRIDGE=vmbr0; FULL_CLONE=0; MAX_RUNNING=99; MIN_FREE_MB=0; MIN_SWAP_WARN_MB=0; MAX_STORAGE_PCT=99; MAX_LIFETIME_S=604800; GRACE_S=600; DESTROY_AFTER_S=86400; LEASE_RENEW=1
 $(cat "$T/lib_nodispatch.sh")
 \"\$@\"" box-remote "$fn" "$@"
 }
