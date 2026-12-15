@@ -31,10 +31,9 @@ default_key() {
 : "${DEFAULT_TTL:=1h}"
 : "${MAX_RUNNING:=6}"
 : "${MIN_FREE_MB:=1536}"
-: "${MIN_SWAP_FREE_MB:=1024}"
+: "${MIN_SWAP_WARN_MB:=1024}"     # warning threshold only; swap-full with free RAM is normal (Linux keeps idle pages swapped)
 : "${MAX_STORAGE_PCT:=85}"
 : "${OWNER:=${USER:-box}}"
-: "${BOX_FORCE:=0}"
 : "${CONNECT_TIMEOUT:=5}"       # seconds to wait per Proxmox address before trying the other one
 : "${IDLE_RENEW:=1}"            # 1 = box commands and attached sessions renew a managed box's lease
 : "${MAX_LIFETIME:=7d}"         # activity never renews a lease past created + MAX_LIFETIME
@@ -112,15 +111,29 @@ ct_ip() {
 }
 
 # Wait until the CT answers pct exec AND eth0 has a DHCP address; then wait (best effort) for sshd.
+# DHCP on busy LANs (e.g. ISP routers under burst) can miss the first DISCOVER,
+# and clones can briefly try to renew the golden image's stale lease, so retry
+# dhclient once and restart systemd-networkd before giving up.
 wait_ready() {
   local id=$1 t=${2:-90} i ip=""
   for ((i=0; i<t; i++)); do
     if pct exec "$id" -- true </dev/null >/dev/null 2>&1; then
       ip=$(ct_ip "$id" || true)
       [ -n "$ip" ] && break
+      if [ "$i" -eq 30 ] || [ "$i" -eq 60 ]; then
+        pct exec "$id" -- dhclient -v eth0 </dev/null >/dev/null 2>&1 || true
+      fi
     fi
     sleep 1
   done
+  if [ -z "$ip" ]; then
+    pct exec "$id" -- systemctl restart systemd-networkd </dev/null >/dev/null 2>&1 || true
+    for ((i=0; i<15; i++)); do
+      sleep 1
+      ip=$(ct_ip "$id" || true)
+      [ -n "$ip" ] && break
+    done
+  fi
   [ -n "$ip" ] || die "CT $id did not get an IPv4 address within ${t}s (still running; inspect or 'box kill')"
   for i in $(seq 1 20); do
     if timeout 2 bash -c "exec 3<>/dev/tcp/$ip/22" 2>/dev/null; then break; fi
@@ -135,17 +148,25 @@ count_running() {
   echo "$n"
 }
 guard_resources() {
-  local need=$1 avail swapfree running used
-  if [ "${BOX_FORCE:-0}" = 1 ]; then log "BOX_FORCE=1: resource guards skipped"; return 0; fi
-  avail=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo)
-  swapfree=$(awk '/^SwapFree:/{print int($2/1024)}' /proc/meminfo)
+  local need=$1 avail swapfree swaptotal running used
+  avail=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+  swapfree=$(awk '/^SwapFree:/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+  swaptotal=$(awk '/^SwapTotal:/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
   running=$(count_running)
-  used=$(pvesm status --storage "$STORAGE" | awk 'NR==2{gsub(/%/,"",$NF); print int($NF)}')
-  log "host: MemAvailable=${avail}MB SwapFree=${swapfree}MB running_boxes=$running $STORAGE=${used}%"
-  [ "$running" -lt "$MAX_RUNNING" ] || die "already $running running boxes (MAX_RUNNING=$MAX_RUNNING); stop one first"
-  [ "$avail" -ge $((need + MIN_FREE_MB)) ] || die "host MemAvailable ${avail}MB < need ${need}MB + headroom ${MIN_FREE_MB}MB (override: BOX_FORCE=1)"
-  [ "$swapfree" -ge "$MIN_SWAP_FREE_MB" ] || die "host SwapFree ${swapfree}MB < ${MIN_SWAP_FREE_MB}MB; host is thrashing-prone (override: BOX_FORCE=1)"
-  [ "$used" -lt "$MAX_STORAGE_PCT" ] || die "$STORAGE is ${used}% full (limit ${MAX_STORAGE_PCT}%)"
+  used=$(pvesm status --storage "$STORAGE" 2>/dev/null | awk 'NR==2{gsub(/%/,"",$NF); print int($NF)}')
+  log "host: MemAvailable=${avail}MB SwapFree=${swapfree}MB/${swaptotal}MB running_boxes=$running $STORAGE=${used:-unknown}%"
+  [ "$running" -lt "$MAX_RUNNING" ] || die "already $running running boxes (MAX_RUNNING=$MAX_RUNNING); stop or kill one first (box list; box kill <id> -f; box gc --destroy -f)"
+  [ "$avail" -ge $((need + MIN_FREE_MB)) ] || die "host MemAvailable ${avail}MB < need ${need}MB + headroom ${MIN_FREE_MB}MB; free RAM (box kill <id> -f) or lower MIN_FREE_MB"
+  # Swap-full with free RAM is normal: Linux keeps idle pages swapped out and never
+  # frees swap proactively (esp. with low swappiness). Only warn here; RAM above is the hard guard.
+  if [ "$swaptotal" -gt 0 ] && [ "$swapfree" -lt "$MIN_SWAP_WARN_MB" ]; then
+    log "warn: SwapFree ${swapfree}MB < ${MIN_SWAP_WARN_MB}MB with ${avail}MB RAM available; harmless if RAM is plentiful, recycle with 'swapoff -a && swapon -a' on the host"
+  fi
+  if [ -n "${used:-}" ]; then
+    [ "$used" -lt "$MAX_STORAGE_PCT" ] || die "$STORAGE is ${used}% full (limit ${MAX_STORAGE_PCT}%)"
+  else
+    log "warn: cannot read $STORAGE usage; skipping storage guard"
+  fi
 }
 
 # Keep ephemeral IDs out of every all-guest backup job. add|remove <id> | prune
@@ -562,12 +583,19 @@ r_doctor() {
 
 # Host-side health for 'box doctor'. One "ok|warn|FAIL<TAB>message" per line.
 r_hostcheck() {
-  local c id mode legacy=0 notmux=""
+  local c id mode legacy=0 notmux="" avail swapfree swaptotal
   for c in pct pvesh pvesm perl flock systemctl; do
     if command -v "$c" >/dev/null 2>&1; then echo "ok	host command: $c"; else echo "FAIL	host command missing: $c"; fi
   done
   if pvesm status --storage "$STORAGE" >/dev/null 2>&1; then echo "ok	storage $STORAGE"; else echo "FAIL	storage $STORAGE not found"; fi
   if ip link show "$BRIDGE" >/dev/null 2>&1; then echo "ok	bridge $BRIDGE"; else echo "FAIL	bridge $BRIDGE missing"; fi
+  avail=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+  swapfree=$(awk '/^SwapFree:/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+  swaptotal=$(awk '/^SwapTotal:/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)
+  echo "ok	host memory: MemAvailable=${avail}MB SwapFree=${swapfree}MB/${swaptotal}MB"
+  if [ "$swaptotal" -gt 0 ] && [ "$swapfree" -lt "${MIN_SWAP_WARN_MB:-1024}" ]; then
+    echo "warn	swap is full (${swapfree}MB free of ${swaptotal}MB) with ${avail}MB RAM available; harmless if RAM is plentiful, recycle with 'swapoff -a && swapon -a', kill expired boxes, or add a swapfile"
+  fi
   if r_guard_golden; then echo "ok	golden CT $GOLDEN_CTID is a template"; else echo "FAIL	golden CT $GOLDEN_CTID missing or not a template (box golden build)"; fi
   if [ -x /usr/local/sbin/box-host ] && systemctl is-active --quiet box-cleanup.timer 2>/dev/null; then
     mode=$(cat /etc/box/cleanup.mode 2>/dev/null || echo '?')
@@ -766,6 +794,9 @@ apt-get clean
 rm -rf /tmp/* /root/.cache
 rm -f /etc/ssh/ssh_host_*
 : >/etc/machine-id
+# Drop the golden's DHCP lease so clones never try to renew its IP first
+# (stale .leases caused RELEASE+DISCOVER storms and No DHCPOFFERS on busy LANs).
+rm -f /var/lib/dhcp/dhclient.*.leases /var/lib/dhcp/dhclient.*.leases~
 PROV
   pct push "$GOLDEN_CTID" "$prov" /root/provision.sh >&2
   fonts_script >"$prov"; pct push "$GOLDEN_CTID" "$prov" /root/box-fonts.sh >&2
@@ -846,7 +877,7 @@ same_host_key() {
 
 remote_env() {
   local v
-  for v in GOLDEN_CTID ID_MIN ID_MAX STORAGE BRIDGE TEMPLATE_VOLID FULL_CLONE MAX_RUNNING MIN_FREE_MB MIN_SWAP_FREE_MB MAX_STORAGE_PCT BOX_FORCE; do
+  for v in GOLDEN_CTID ID_MIN ID_MAX STORAGE BRIDGE TEMPLATE_VOLID FULL_CLONE MAX_RUNNING MIN_FREE_MB MIN_SWAP_WARN_MB MAX_STORAGE_PCT; do
     printf '%s=%q\n' "$v" "${!v}"
   done
   printf 'LEASE_RENEW=%q\nMAX_LIFETIME_S=%q\nGRACE_S=%q\nDESTROY_AFTER_S=%q\n' \
@@ -1118,7 +1149,7 @@ DEFAULT_DISK=$DEFAULT_DISK
 DEFAULT_TTL=$DEFAULT_TTL
 MAX_RUNNING=$MAX_RUNNING
 MIN_FREE_MB=$MIN_FREE_MB
-MIN_SWAP_FREE_MB=$MIN_SWAP_FREE_MB
+MIN_SWAP_WARN_MB=${MIN_SWAP_WARN_MB:-${MIN_SWAP_FREE_MB:-1024}}
 MAX_STORAGE_PCT=$MAX_STORAGE_PCT
 OWNER=$OWNER
 CONNECT_TIMEOUT=$CONNECT_TIMEOUT
@@ -1638,9 +1669,10 @@ SEMANTICS
                     soon as it answers. One-time setup: box init --alt root@<tailscale-ip> --force.
   safety            every command only touches ids 9101-9199 with PVE tag "box".
                     Anything else is refused. Truly destructive: kill, gc --destroy.
-  guards            new/resume refuse when host RAM/swap is low, MAX_RUNNING boxes (default 6)
+  guards            new/resume refuse when host RAM is low, MAX_RUNNING boxes (default 6)
                     are running, or storage >=85%. Raise MAX_RUNNING in the config; the RAM guard
-                    is the real limit. Override only with explicit human OK: BOX_FORCE=1.
+                    is the real limit. Low swap alone never blocks: it only warns (swap-full
+                    with free RAM is normal; recycle with 'swapoff -a && swapon -a').
   backups           box ids are excluded from all-guest backup jobs before the CT exists. PVE always
                     backs up a container's rootfs (backup=0 only works on extra mount points), so
                     exclusion is the guard. 'box doctor' verifies it.
@@ -1653,7 +1685,7 @@ CONFIG & STATE
                          BRIDGE TEMPLATE_VOLID GOLDEN_CTID ID_MIN ID_MAX defaults, guards, OWNER,
                          CONNECT_TIMEOUT IDLE_RENEW MAX_LIFETIME GRACE DESTROY_AFTER RECONNECT_TRIES
   ~/.box/                local state: "current" file, sessions/<key> per agent, per-box known_hosts, ssh control socket
-  env overrides          BOX_CONFIG BOX_STATE BOX_FORCE=1 BOX_SESSION
+  env overrides          BOX_CONFIG BOX_STATE BOX_SESSION
 USAGE
 }
 
